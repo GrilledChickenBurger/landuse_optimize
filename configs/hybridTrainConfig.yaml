@@ -146,6 +146,11 @@ data:
       transunet: 1
       vit: 4
       swin: 4
+      cthbnet: 4
+      tnet: 32
+      afamamba: 2
+      lightformer: 16
+      lwganet: 16
     server: # 4090 服务器
       unet: 8
       attunet: 32
@@ -153,6 +158,11 @@ data:
       transunet: 32
       vit: 32
       swin: 32
+      cthbnet: 32
+      tnet: 32
+      afamamba: 32
+      lightformer: 64
+      lwganet: 64
   # 按「机器档位」的 DataLoader 进程数, 与顶层 profile 联动.
   # 本机(Windows) 用 spawn: 建 worker 需把整个内存数据集序列化过去(实测 ~8.5s/DataLoader),
   # 而本机 batch 只有 1~8、__getitem__ 仅做索引, worker 无收益 => 0(主进程加载);
@@ -171,6 +181,9 @@ training:
   #             vit       → 未加权 softmax CE (≡ BCE, 无 label smoothing/mixup)
   #             fcn       → 未加权 CrossEntropy (≡ BCE)
   #             swin      → label smoothing 0.1 的 BCE (官方关闭 mixup 时的 LabelSmoothingCE 分支; mixup 未引入)
+  #             cthbnet   → mask 分支纯 NLL (官方 jaccard_weight=0, C=2 等价未加权 BCE)
+  #             tnet      → SoftCE(0.05) + Dice(0.05), 1:1 (官方实现)
+  #             lwganet   → 主头 SoftCE(0.05)+Dice(0.05) + 0.4 × 辅助头 SoftCE(0.05) (官方 UnetFormerLoss, use_aux_loss=True)
   #             convlstm / cgan → 暂回退 0.5*BCE + 0.5*Dice (cgan 对抗损失需双网络; convlstm 原论文为回归)
   #           "focal_dice" = 统一 Focal+Dice 各 0.5 (保证多模型结构公平对比)
   loss_type: "original"
@@ -267,6 +280,66 @@ optimizer:
         epsilon: 0.00000001,
         gradient_clip: 1.0,
       }
+    cthbnet:
+      {
+        name: "adam",
+        learning_rate: 0.0001,
+        weight_decay: 0.00001,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    tnet:
+      {
+        name: "adamw",
+        learning_rate: 0.0006,
+        weight_decay: 0.001,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    afamamba:
+      {
+        name: "adam",
+        learning_rate: 0.0001,
+        weight_decay: 0.00001,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    # LightFormer 官方: AdamW + Lookahead, 分层 lr (主头 9e-3 / backbone 1e-3), CosineAnnealingLR(eta_min=1e-6)
+    # 本项目 bs=16 (官方 8) + 128 输入 (官方 512)，主 lr 取官方 1/3 = 3e-3，保持 1:9 分层比例
+    lightformer:
+      {
+        name: "adamw",
+        learning_rate: 0.002,
+        backbone_learning_rate: 0.001,
+        backbone_weight_decay: 0.01,
+        eta_min: 0.00002,
+        weight_decay: 0.01,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    # LWGANet 官方: AdamW + Lookahead, lr = backbone_lr = 4e-4, wd = 0.01,
+    # CosineAnnealingLR(T_max=30, eta_min=1e-6); 本项目沿用官方 lr, 调度换成统一 warmup 6 + cosine
+    lwganet:
+      {
+        name: "adamw",
+        learning_rate: 0.0004,
+        backbone_learning_rate: 0.0004,
+        backbone_weight_decay: 0.01,
+        eta_min: 0.00002,
+        weight_decay: 0.01,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
   server:
     default:
       {
@@ -338,6 +411,62 @@ optimizer:
         epsilon: 0.00000001,
         gradient_clip: 1.0,
       }
+    cthbnet:
+      {
+        name: "adam",
+        learning_rate: 0.0001,
+        weight_decay: 0.00001,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    tnet:
+      {
+        name: "adamw",
+        learning_rate: 0.0006,
+        weight_decay: 0.001,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    afamamba:
+      {
+        name: "adam",
+        learning_rate: 0.0002,
+        weight_decay: 0.00001,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    lightformer:
+      {
+        name: "adamw",
+        learning_rate: 0.003,
+        backbone_learning_rate: 0.0003,
+        backbone_weight_decay: 0.01,
+        eta_min: 0.000001,
+        weight_decay: 0.01,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
+    lwganet:
+      {
+        name: "adamw",
+        learning_rate: 0.0004,
+        backbone_learning_rate: 0.0004,
+        backbone_weight_decay: 0.01,
+        eta_min: 0.00002,
+        weight_decay: 0.01,
+        beta_1: 0.9,
+        amsgrad: false,
+        epsilon: 0.00000001,
+        gradient_clip: 1.0,
+      }
 
 validation:
   split: "val"
@@ -366,15 +495,60 @@ model:
     m1_src: null
     m1_pos: null
     # decoder 可插拔算子开关, 见 models/decoder_ops/; 默认项与官方 TransUNet 等价
-    up_type: "bilinear"       # bilinear(默认) | dysample(替换 3.1) | carafe(新增 3.2, 仅末级并联)
-    conv_type: "conv2drelu"   # conv2drelu(默认) | large_kernel(替换 3.2) | parallel_local(新增 3.4)
-    fusion_type: "concat"     # concat(默认) | cross_scale(新增 3.3)
+    up_type: "bilinear" # bilinear(默认) | dysample(替换 3.1) | carafe(新增 3.2, 仅末级并联)
+    conv_type: "conv2drelu" # conv2drelu(默认) | large_kernel(替换 3.2) | parallel_local(新增 3.4)
+    fusion_type: "concat" # concat(默认) | cross_scale(新增 3.3)
     # R50 主干 block 开关, 见 models/blocks/
-    resblock_type: "preact"   # preact(默认) | convnext(替换 3.3)
+    resblock_type: "preact" # preact(默认) | convnext(替换 3.3)
     # 新增类开关
-    parallel_local: false     # 新增 3.4 并联局部算子 (等价 conv_type=parallel_local)
-    high_res_skip: false      # 新增 3.1 / B1 高分辨率注入
-    n_skip: 3                 # skip 级数; high_res_skip 开启时自动提升到 4
+    parallel_local: false # 新增 3.4 并联局部算子 (等价 conv_type=parallel_local)
+    high_res_skip: false # 新增 3.1 / B1 高分辨率注入
+    n_skip: 3 # skip 级数; high_res_skip 开启时自动提升到 4
+
+  # CTHBNet: 官方实现(models/cthbnet.py), 结构与官方默认值一致, 仅把输入尺寸改为 128
+  cthbnet:
+    img_size: 128
+    patch_size: 4
+    embed_dim: 96
+    depths: [2, 2, 6, 2]
+    num_heads: [4, 8, 16, 32]
+    window_size: 8
+    mlp_ratio: 4.0
+    drop_path_rate: 0.1
+
+  # TNet: 官方实现(models/tnet.py), 结构与官方默认值一致;
+  # pretrained=False: 本项目 10 通道输入且从零训练, 官方 ImageNet 预训练权重不可直接使用
+  tnet:
+    decode_channels: 64
+    dropout: 0.1
+    backbone_name: "swsl_resnet18"
+    pretrained: false
+    window_size: 8
+
+  # AfaMamba: 官方实现(models/afamamba.py), 结构与官方默认值一致;
+  # pretrained=False: 本项目 10 通道输入且从零训练, 官方 ImageNet 预训练权重不可直接使用
+  afamamba:
+    decode_channels: 64
+    dropout: 0.1
+    backbone_name: "swsl_resnet18"
+    pretrained: false
+
+  # LightFormer: 官方实现(models/lightformer.py), CNN 编码器(resnet18) + Transformer/CNN 混合轻量解码器
+  # 损失 UnetFormerLoss = SoftCE(0.05)+Dice(0.05), 复用 cal_loss_tnet
+  lightformer:
+    decode_channels: 64
+    dropout: 0.1
+    backbone_name: "resnet18"
+    pretrained: false
+    window_size: 8
+
+  # LWGANet: 官方实现(models/lwganet.py), LWGANet_L2(1442/e96/k11/ReLU) 编码器 + UNetFormer 解码器
+  # 损失 UnetFormerLoss = 主头 SoftCE(0.05)+Dice(0.05) + 0.4 × 辅助头 SoftCE(0.05)
+  lwganet:
+    decode_channels: 64
+    dropout: 0.1
+    window_size: 8
+    drop_path_rate: 0.1
 
   # 新增模型配置说明见 trainConfig.yaml 的 model 节
   convlstm:
