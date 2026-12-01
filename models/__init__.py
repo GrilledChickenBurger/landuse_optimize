@@ -11,6 +11,11 @@ from .cgan import CGAN
 from .vit import ViT
 from .swin import Swin
 from .dyscale_c_transunet import DyScaleCTransUNet
+from .cthbnet import CTHBNet
+from .tnet import TNET
+from .afamamba import AFA
+from .lightformer import LightFormer
+from .lwganet import LWGANetUNetFormer
 
 def create_model(model_type:str, in_ch:int, out_ch:int, model_config:Optional[dict]=None):
     print(f"\n================= 开始初始化模型【{model_type}】... =================")
@@ -41,5 +46,15 @@ def create_model(model_type:str, in_ch:int, out_ch:int, model_config:Optional[di
         return Swin(in_ch, out_ch, **model_config)
     elif model_type == 'dyscale_c_transunet':
         return DyScaleCTransUNet(in_channels=in_ch, class_num=out_ch, **model_config)
+    elif model_type == 'cthbnet':
+        return CTHBNet(in_chans=in_ch, num_classes=out_ch, **model_config)
+    elif model_type == 'tnet':
+        return TNET(num_classes=out_ch, in_chans=in_ch, **model_config)
+    elif model_type == 'afamamba':
+        return AFA(num_classes=out_ch, in_chans=in_ch, **model_config)
+    elif model_type == 'lightformer':
+        return LightFormer(num_classes=out_ch, in_chans=in_ch, **model_config)
+    elif model_type == 'lwganet':
+        return LWGANetUNetFormer(in_chans=in_ch, num_classes=out_ch, **model_config)
     else:
         raise ValueError(f"不支持的模型类型: {model_type}")
