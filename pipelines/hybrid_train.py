@@ -26,7 +26,7 @@ from datasets.hybrid_dataloader import HybridDataset
 from utils.tools import ensure_folder, get_yaml
 from utils.training_utils import (
     get_optimizer, ExpoAverageMeter, cal_loss, MetricsMeter,
-    get_original_loss_fn,
+    get_original_loss_fn, Lookahead,
 )
 from pipelines.train import process_batch, visualize_outputs
 
@@ -289,6 +289,99 @@ def _resolve_optimizer_config(config, model_type: str):
     return getattr(group, model_type, group.default)
 
 
+def _build_tnet_official_optimizer(model, optimizer_config, train_dataloader, train_config):
+    """TNet 官方优化器: 分层学习率 + AdamW + Lookahead + OneCycleLR.
+
+    对齐官方 config/loveda/tnet.py:
+      lr = 6e-4, weight_decay = 0.001
+      backbone_lr = 6e-5, backbone_weight_decay = 0.01
+      layerwise_params = {"backbone.*": dict(lr=backbone_lr, weight_decay=backbone_weight_decay)}
+      base_optimizer = AdamW(net_params, lr=lr, weight_decay=weight_decay)
+      optimizer = Lookahead(base_optimizer)
+      lr_scheduler = OneCycleLR(optimizer, max_lr=lr, epochs=max_epoch,
+                                steps_per_epoch=len(train_loader),
+                                pct_start=0.01, anneal_strategy='linear')
+
+    主 lr / wd 取 config (optimizer.{profile}.tnet), backbone 按官方比例 lr/10、wd=0.01。
+    """
+    main_lr = float(optimizer_config.learning_rate)
+    main_wd = float(optimizer_config.weight_decay)
+    backbone_lr = main_lr / 10.0
+    backbone_wd = 0.01
+
+    backbone_params, other_params = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        (backbone_params if name.startswith("backbone.") else other_params).append(p)
+
+    param_groups = [
+        {"params": other_params, "lr": main_lr, "weight_decay": main_wd},
+        {"params": backbone_params, "lr": backbone_lr, "weight_decay": backbone_wd},
+    ]
+    base_optimizer = torch.optim.AdamW(
+        param_groups,
+        betas=(float(getattr(optimizer_config, 'beta_1', 0.9)), 0.999),
+        eps=float(getattr(optimizer_config, 'epsilon', 1e-8)),
+    )
+    optimizer = Lookahead(base_optimizer)
+
+    steps_per_epoch = len(train_dataloader)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=[main_lr, backbone_lr],
+        epochs=int(train_config.num_epochs),
+        steps_per_epoch=steps_per_epoch,
+        pct_start=0.01,
+        anneal_strategy='linear',
+    )
+    return optimizer, scheduler
+
+
+def _build_layered_lookahead_optimizer(model, optimizer_config):
+    """LightFormer / LWGANet 优化器: 分层学习率 + AdamW + Lookahead.
+
+    LightFormer 官方 config/loveda/config.py:
+      lr = 9e-3, weight_decay = 0.01
+      backbone_lr = 1e-3, backbone_weight_decay = 0.01   (比例 1:9)
+    LWGANet 官方 config/loveda/unetformer_lwganet_l2_e30.py:
+      lr = 4e-4, weight_decay = 0.01
+      backbone_lr = 4e-4, backbone_weight_decay = 0.01   (与主 lr 相同)
+    两者均为:
+      layerwise_params = {"backbone.*": dict(lr=backbone_lr, weight_decay=backbone_weight_decay)}
+      base_optimizer = torch.optim.AdamW(net_params, lr=lr, weight_decay=weight_decay)
+      optimizer = Lookahead(base_optimizer)
+
+    与官方的差异及原因:
+      1. LightFormer 主 lr 取 config 值 (本项目 2e-3, 官方 9e-3 的约 1/4): 官方 bs=8、512 输入,
+         本项目 bs=16、128 输入; 实测 3e-3 无 warmup 明显劣于 1e-3, 故取 2e-3。
+         LWGANet 沿用官方 4e-4 (两边 lr 相同, 分层只是形式上保留)。
+      2. 调度不在此处构建: 官方为纯 CosineAnnealingLR, 实测无 warmup 时大 lr 前期过冲,
+         本实现改用统一的"线性 warmup + cosine"(_apply_lr), 支持分层 lr。
+    """
+    main_lr = float(optimizer_config.learning_rate)
+    main_wd = float(optimizer_config.weight_decay)
+    backbone_lr = float(getattr(optimizer_config, 'backbone_learning_rate', main_lr / 9.0))
+    backbone_wd = float(getattr(optimizer_config, 'backbone_weight_decay', 0.01))
+
+    backbone_params, other_params = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        (backbone_params if name.startswith("backbone.") else other_params).append(p)
+
+    param_groups = [
+        {"params": other_params, "lr": main_lr, "weight_decay": main_wd},
+        {"params": backbone_params, "lr": backbone_lr, "weight_decay": backbone_wd},
+    ]
+    base_optimizer = torch.optim.AdamW(
+        param_groups,
+        betas=(float(getattr(optimizer_config, 'beta_1', 0.9)), 0.999),
+        eps=float(getattr(optimizer_config, 'epsilon', 1e-8)),
+    )
+    return Lookahead(base_optimizer)
+
+
 def _apply_lr(optimizer, base_lrs, step, warmup_steps, decay_steps, min_lr, use_cosine):
     """按全局步 step 设置学习率: 线性 warmup → cosine 衰减到 min_lr.
 
@@ -364,29 +457,61 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
         out_ch=1,
         model_config=getattr(config.model, model_type, {}),
     ).to(device)
-    optimizer = get_optimizer(
-        name=optimizer_config.name,
-        parameters=model.parameters(),
-        learning_rate=optimizer_config.learning_rate,
-        weight_decay=optimizer_config.weight_decay,
-        beta_1=optimizer_config.beta_1,
-        amsgrad=optimizer_config.amsgrad,
-        epsilon=optimizer_config.epsilon,
-    )
 
-    # 2.1 学习率调度: 前 warmup_epochs 线性 warmup, 之后 cosine 衰减到 min_lr (按总步数)
-    warmup_epochs = getattr(train_config, 'warmup_epochs', 0)
-    lr_sched_cfg = getattr(train_config, 'lr_scheduler', None)
-    use_cosine = lr_sched_cfg is not None and getattr(lr_sched_cfg, 'name', 'none') == 'cosine'
-    min_lr = getattr(lr_sched_cfg, 'min_lr', 1e-6) if lr_sched_cfg is not None else 1e-6
-    # 峰值学习率取配置值(而非优化器当前值), 保证断点续训时调度进度不受影响
-    base_lrs = [optimizer_config.learning_rate] * len(optimizer.param_groups)
-    steps_per_epoch = len(train_dataloader)
-    warmup_steps = warmup_epochs * steps_per_epoch
-    total_steps = max(train_config.num_epochs * steps_per_epoch, warmup_steps + 1)
-    decay_steps = max(total_steps - warmup_steps, 1)
-    print(f"学习率调度: warmup {warmup_epochs} epoch ({warmup_steps} 步)"
-          + (f" + cosine → min_lr={min_lr} (总 {total_steps} 步)" if use_cosine else " (无 cosine)"))
+    # TNet 走官方优化器 (分层 lr + AdamW + Lookahead + OneCycleLR), 其余模型沿用统一 warmup+cosine.
+    # LightFormer / LWGANet 同理走其官方方案 (分层 lr + AdamW + Lookahead + CosineAnnealingLR).
+    use_tnet_official = (model_type == 'tnet')
+    use_layered_lookahead = model_type in ('lightformer', 'lwganet')
+    if use_tnet_official:
+        optimizer, lr_scheduler = _build_tnet_official_optimizer(
+            model, optimizer_config, train_dataloader, train_config)
+        base_lrs = None
+        warmup_steps = decay_steps = 0
+        min_lr = 0.0
+        use_cosine = False
+        print(f"学习率调度: OneCycleLR (TNet 官方, max_lr={optimizer_config.learning_rate}, "
+              f"pct_start=0.01, anneal_strategy=linear)")
+    elif use_layered_lookahead:
+        # 分层 lr + AdamW + Lookahead, 调度沿用统一 warmup+cosine (比官方纯 cosine 更稳)
+        optimizer = _build_layered_lookahead_optimizer(model, optimizer_config)
+        lr_scheduler = None
+        main_lr = float(optimizer_config.learning_rate)
+        bb_lr = float(getattr(optimizer_config, 'backbone_learning_rate', main_lr / 9.0))
+        min_lr = float(getattr(optimizer_config, 'eta_min', 1e-6))
+        base_lrs = [main_lr, bb_lr]  # 顺序须与 param_groups 一致: [other, backbone]
+        warmup_epochs = int(getattr(train_config, 'warmup_epochs', 0))
+        steps_per_epoch = len(train_dataloader)
+        warmup_steps = warmup_epochs * steps_per_epoch
+        total_steps = max(int(train_config.num_epochs) * steps_per_epoch, warmup_steps + 1)
+        decay_steps = max(total_steps - warmup_steps, 1)
+        use_cosine = True
+        print(f"学习率调度: warmup {warmup_epochs} epoch + cosine → min_lr={min_lr} "
+              f"({model_type}, 主 lr={main_lr}, backbone lr={bb_lr}, AdamW + Lookahead, 总 {total_steps} 步)")
+    else:
+        optimizer = get_optimizer(
+            name=optimizer_config.name,
+            parameters=model.parameters(),
+            learning_rate=optimizer_config.learning_rate,
+            weight_decay=optimizer_config.weight_decay,
+            beta_1=optimizer_config.beta_1,
+            amsgrad=optimizer_config.amsgrad,
+            epsilon=optimizer_config.epsilon,
+        )
+        lr_scheduler = None
+
+        # 2.1 学习率调度: 前 warmup_epochs 线性 warmup, 之后 cosine 衰减到 min_lr (按总步数)
+        warmup_epochs = getattr(train_config, 'warmup_epochs', 0)
+        lr_sched_cfg = getattr(train_config, 'lr_scheduler', None)
+        use_cosine = lr_sched_cfg is not None and getattr(lr_sched_cfg, 'name', 'none') == 'cosine'
+        min_lr = getattr(lr_sched_cfg, 'min_lr', 1e-6) if lr_sched_cfg is not None else 1e-6
+        # 峰值学习率取配置值(而非优化器当前值), 保证断点续训时调度进度不受影响
+        base_lrs = [optimizer_config.learning_rate] * len(optimizer.param_groups)
+        steps_per_epoch = len(train_dataloader)
+        warmup_steps = warmup_epochs * steps_per_epoch
+        total_steps = max(train_config.num_epochs * steps_per_epoch, warmup_steps + 1)
+        decay_steps = max(total_steps - warmup_steps, 1)
+        print(f"学习率调度: warmup {warmup_epochs} epoch ({warmup_steps} 步)"
+              + (f" + cosine → min_lr={min_lr} (总 {total_steps} 步)" if use_cosine else " (无 cosine)"))
 
     # 损失函数: 由 config.training.loss_type 决定 (original / focal_dice)
     loss_fn = _resolve_loss_fn(config, model_type)
@@ -418,6 +543,8 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
         checkpoint = torch.load(checkpoint_path, map_location=device)
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        if lr_scheduler is not None and checkpoint.get('scheduler_state_dict') is not None:
+            lr_scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch'] + 1
         epochs_since_improvement = checkpoint.get('epochs_since_improvement', 0)
         # 选点准则必须与 checkpoint 一致, 否则新旧口径混用会导致 best_model 误覆盖.
@@ -478,9 +605,12 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
                 pass
             optimizer.step()
 
-            # 学习率调度: 线性 warmup + cosine 衰减 (按全局步数)
-            _apply_lr(optimizer, base_lrs, tensorboard_step,
-                      warmup_steps, decay_steps, min_lr, use_cosine)
+            # 学习率调度: TNet 用 OneCycleLR.step(); 其余用 warmup + cosine
+            if lr_scheduler is not None:
+                lr_scheduler.step()
+            else:
+                _apply_lr(optimizer, base_lrs, tensorboard_step,
+                          warmup_steps, decay_steps, min_lr, use_cosine)
 
             train_loss.update(loss.item())
             batch_time.update(time.time() - start)
@@ -544,6 +674,8 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
             'config': config,
             'timestamp': run_timestamp,
         }
+        if lr_scheduler is not None:
+            checkpoint['scheduler_state_dict'] = lr_scheduler.state_dict()
         torch.save(checkpoint, os.path.join(checkpoint_dir, "latest_checkpoint.pth"))
 
         if (epoch + 1) % train_config.save_frequency == 0:
