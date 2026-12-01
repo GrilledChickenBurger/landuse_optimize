@@ -1,6 +1,7 @@
 # 训练模型相关工具
 import os
 import json
+from collections import defaultdict
 import torch
 import torch.optim as optim
 import torch.nn.functional as F
@@ -27,6 +28,79 @@ def get_optimizer(name, parameters, learning_rate, weight_decay,
     else:
         raise NotImplementedError(f"Optimizer {name} not supported.")
     return optimizer
+
+
+class Lookahead(torch.optim.Optimizer):
+    """Lookahead Optimizer (Zhang et al., NeurIPS 2019).
+
+    TNet 官方 config/loveda/tnet.py 用 `Lookahead(base_optimizer)` 包装 AdamW,
+    未显式传 alpha/k, 即采用论文默认 alpha=0.5、k=6。
+    参考 pytorch 生态标准实现 (Ranger / timm), 支持 state_dict/load_state_dict,
+    以便与本项目 checkpoint 断点续训机制兼容。
+    """
+
+    def __init__(self, base_optimizer, alpha=0.5, k=6):
+        if not 0.0 <= alpha <= 1.0:
+            raise ValueError(f'Invalid slow update rate: {alpha}')
+        if not 1 <= k:
+            raise ValueError(f'Invalid lookahead steps: {k}')
+        defaults = dict(lookahead_alpha=alpha, lookahead_k=k, lookahead_step=0)
+        self.base_optimizer = base_optimizer
+        self.param_groups = self.base_optimizer.param_groups
+        self.defaults = self.base_optimizer.defaults
+        self.defaults.update(defaults)
+        self.state = defaultdict(dict)
+        for name, default in self.defaults.items():
+            for group in self.param_groups:
+                group.setdefault(name, default)
+
+    def zero_grad(self, set_to_none: bool = True):
+        self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
+    def update_slow(self, group):
+        for fast_p in group["params"]:
+            if fast_p.grad is None:
+                continue
+            param_state = self.state[fast_p]
+            if "slow_param" not in param_state:
+                param_state["slow_param"] = torch.zeros_like(fast_p.data)
+                param_state["slow_param"].copy_(fast_p.data)
+            slow = param_state["slow_param"]
+            slow += (fast_p.data - slow) * group["lookahead_alpha"]
+            fast_p.data.copy_(slow)
+
+    def sync_lookahead(self):
+        for group in self.param_groups:
+            self.update_slow(group)
+
+    def step(self, closure=None):
+        loss = self.base_optimizer.step(closure)
+        for group in self.param_groups:
+            group["lookahead_step"] += 1
+            if group["lookahead_step"] % group["lookahead_k"] == 0:
+                self.update_slow(group)
+        return loss
+
+    def state_dict(self):
+        fast_state_dict = self.base_optimizer.state_dict()
+        slow_state = {
+            (id(k) if isinstance(k, torch.Tensor) else k): v
+            for k, v in self.state.items()
+        }
+        return {
+            "state": fast_state_dict["state"],
+            "slow_state": slow_state,
+            "param_groups": fast_state_dict["param_groups"],
+        }
+
+    def load_state_dict(self, state_dict):
+        self.base_optimizer.load_state_dict({
+            "state": state_dict["state"],
+            "param_groups": state_dict["param_groups"],
+        })
+        self.state = defaultdict(dict)
+        self.state.update(state_dict.get("slow_state", {}))
+
 
 def adjust_learning_rate(optimizer, shrink_factor):
     """
@@ -205,6 +279,76 @@ def cal_loss_bce(output: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return F.binary_cross_entropy_with_logits(output, target.float())
 
 
+def cal_loss_cthbnet(output: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """CTHBNet 官方损失适配: 仅 mask 分支的纯 NLL (未加权 CE).
+
+    官方 losses.py 的 LossMymodel 组合三任务 [mask, contour, distance], 权重 [1,1,1]:
+      criterion1 = LossMulti(num_classes=2)   # mask 损失
+      criterion2 = LossMulti(num_classes=2)   # contour 损失
+      criterion3 = nn.MSELoss()               # distance 损失
+    其中 LossMulti.__init__ 的 jaccard_weight 默认 0, 且 LossMymodel 未显式传入,
+    故官方实际 mask/contour 损失 = (1 - 0) * nn.NLLLoss(weight=None) = 纯 NLL
+    (softmax 交叉熵); Jaccard 项因 `if self.jaccard_weight:` 恒为 False 而不参与。
+
+    本项目只有变化掩码标签 (无 contour 边界图 / distance 距离图), 故仅保留 mask 分支;
+    C=2 的 NLLLoss(log_softmax(x)) 与单通道 BCEWithLogits(x) 数学恒等 (见 cal_loss_bce),
+    因此直接等价复用未加权 BCE —— 这是对官方"实际训练损失"的最贴近复现。
+    """
+    return cal_loss_bce(output, target)
+
+
+def cal_loss_afamamba(outputs, target: torch.Tensor,
+                      ce_smooth: float = 0.05, dice_smooth: float = 0.05) -> torch.Tensor:
+    """AfaMamba 官方损失 AFALoss5: 主头 + 4 个辅助头各算 SoftCE(0.05)+Dice(0.05) 后取平均.
+
+    官方 sie_loss.py 的 AFALoss5:
+      main_loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05),
+                            DiceLoss(smooth=0.05), 1.0, 1.0)
+      训练时模型返回 (x, s1, s2, s3, s4), 每个头都过 main_loss, 最后 /5 平均;
+      验证时模型只返回主头 x, 只算一个 main_loss.
+    其中 SoftCE(0.05) + Dice(0.05) 与 cal_loss_tnet 完全一致, 故直接复用;
+    C=2 单通道口径下的数学等价性见 cal_loss_tnet / cal_loss_bce_ls.
+
+    Parameters
+    -----------
+    - outputs: 模型输出. 训练态为 (main, s1, s2, s3, s4) 的 tuple/list,
+      验证态为单张量 main, 形状 (batch_size, 1, 128, 128).
+    - target: 目标值, 形状 (batch_size, 1, 128, 128)
+    """
+    if isinstance(outputs, (tuple, list)):
+        return sum(cal_loss_tnet(o, target, ce_smooth, dice_smooth) for o in outputs) / len(outputs)
+    return cal_loss_tnet(outputs, target, ce_smooth, dice_smooth)
+
+
+def cal_loss_lwganet(outputs, target: torch.Tensor,
+                     ce_smooth: float = 0.05, dice_smooth: float = 0.05,
+                     aux_weight: float = 0.4) -> torch.Tensor:
+    """LWGANet 官方损失 UnetFormerLoss: 主头 SoftCE+Dice + 0.4 × 辅助头 SoftCE.
+
+    官方 geoseg/losses/useful_loss.py 的 UnetFormerLoss:
+      main_loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05),
+                            DiceLoss(smooth=0.05), 1.0, 1.0)
+      aux_loss  = SoftCrossEntropyLoss(smooth_factor=0.05)
+      训练时模型返回 (logit_main, logit_aux) 且 len(logits)==2:
+          loss = main_loss(logit_main, labels) + 0.4 * aux_loss(logit_aux, labels)
+      否则只算 main_loss.
+    其中主头的 SoftCE+Dice 与 cal_loss_tnet 完全一致, 直接复用;
+    辅助头为纯 SoftCE, 复用 cal_loss_bce_ls (C=2 等价).
+    官方配置 use_aux_loss=True, 故训练态启用辅助损失; 验证态模型只返回主头.
+
+    Parameters
+    -----------
+    - outputs: 模型输出. 训练态为 (main, aux) 的 tuple/list, 验证态为单张量 main,
+      形状均为 (batch_size, 1, 128, 128)
+    - target: 目标值, 形状 (batch_size, 1, 128, 128)
+    """
+    if isinstance(outputs, (tuple, list)) and len(outputs) == 2:
+        main, aux = outputs
+        return cal_loss_tnet(main, target, ce_smooth, dice_smooth) + \
+            aux_weight * cal_loss_bce_ls(aux, target, smoothing=ce_smooth, num_classes=2)
+    return cal_loss_tnet(outputs, target, ce_smooth, dice_smooth)
+
+
 def cal_loss_bce_ls(output: torch.Tensor, target: torch.Tensor,
                     smoothing: float = 0.1, num_classes: int = 2) -> torch.Tensor:
     """
@@ -237,6 +381,30 @@ def cal_loss_bce_ls(output: torch.Tensor, target: torch.Tensor,
     on_value = 1.0 - smoothing + off_value
     y_smooth = y * on_value + (1.0 - y) * off_value
     return F.binary_cross_entropy_with_logits(output, y_smooth)
+
+
+def cal_loss_tnet(output: torch.Tensor, target: torch.Tensor,
+                  ce_smooth: float = 0.05, dice_smooth: float = 0.05,
+                  ignore_index: int = 2) -> torch.Tensor:
+    """TNet 官方损失: SoftCE(smooth=0.05) + Dice(smooth=0.05), 权重 1:1."""
+    ce = cal_loss_bce_ls(output, target, smoothing=ce_smooth, num_classes=2)
+    y = target.float()
+    p = torch.sigmoid(output).float()
+    mask = (y != ignore_index).float()
+    p = p * mask
+    y = y * mask
+    dims = (0, 2, 3)
+
+    def _dice(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        inter = (a * b).sum(dim=dims)
+        card = (a + b).sum(dim=dims)
+        return 1.0 - (2.0 * inter + dice_smooth) / (card + dice_smooth).clamp_min(1e-7)
+
+    fg, bg = _dice(p, y), _dice(1.0 - p, 1.0 - y)
+    has_fg = (y.sum(dim=dims) > 0).float()
+    has_bg = ((1.0 - y).sum(dim=dims) > 0).float()
+    dice = (fg * has_fg + bg * has_bg) / (has_fg + has_bg).clamp_min(1e-7)
+    return ce + dice.mean()
 
 
 def cal_loss_bce_dice(output: torch.Tensor, target: torch.Tensor,
@@ -422,6 +590,11 @@ ORIGINAL_LOSS_MAP = {
     'transunet': 'bce_dice',     # TransUNet 官方实现: 0.5*CE + 0.5*Dice (smooth=1e-5)
     'vit':       'bce',          # ViT: 官方未加权 softmax CE (无 label smoothing/mixup), C=2 等价 BCE
     'swin':      'bce_ls',       # Swin: 官方关闭 mixup 时的 label smoothing 分支 (timm LabelSmoothingCE, eps=0.1)
+    'cthbnet':   'cthbnet',      # CTHBNet: 官方 mask 分支纯 NLL (jaccard_weight=0), C=2 等价未加权 BCE
+    'tnet':      'soft_ce_dice_tnet',  # TNet 官方: SoftCE(0.05) + Dice(0.05), 1:1
+    'afamamba':  'afamamba',     # AfaMamba 官方: 主+4辅助头各算 SoftCE(0.05)+Dice(0.05) 后平均
+    'lightformer': 'soft_ce_dice_tnet',  # LightFormer 官方: UnetFormerLoss = SoftCE(0.05)+Dice(0.05), 1:1
+    'lwganet':   'lwganet',      # LWGANet 官方: 主头 SoftCE+Dice + 0.4 × 辅助头 SoftCE
     # 其余新增模型: 论文原版损失无法直接用于"单网络逐像素二分类"口径,
     # 暂回退到像素级 BCE + Dice (cgan 的对抗损失需双网络, 本项目只移植生成器;
     # convlstm 原论文为回归任务, 没有对应的分割损失)
@@ -435,6 +608,10 @@ _ORIGINAL_LOSS_FNS = {
     'dice':        cal_loss_dice,
     'weighted_ce': cal_loss_weighted_ce,
     'bce_dice':    cal_loss_bce_dice,
+    'soft_ce_dice_tnet': cal_loss_tnet,
+    'cthbnet':     cal_loss_cthbnet,
+    'afamamba':    cal_loss_afamamba,
+    'lwganet':     cal_loss_lwganet,
 }
 
 
