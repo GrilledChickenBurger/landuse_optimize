@@ -33,6 +33,10 @@ import torch.nn.functional as F
 import numpy as np
 import torch.utils.checkpoint as checkpoint
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+
+from .decoder_ops import build_upsample, build_conv, build_fusion
+from .fusion import InputFactorLUCrossAttn
+
 try:
     import os, sys
     kernel_path = os.path.abspath(os.path.join('..'))
@@ -611,6 +615,27 @@ class DUpsampling(nn.Module):
         return x
 
 
+class _ChannelChangeUpsample(nn.Module):
+    """[新增] 通道变换 + 上采样组合算子, 用于替换 CTHBNet 官方 DUpsampling.
+
+    DUpsampling 将通道变换与 2× 上采样耦合为一个模块; 而 decoder_ops 中的
+    bilinear / dysample / carafe 均保持通道不变. 本类在通道变换层之后接入
+    无通道变换的上采样算子, 对外保持 DUpsampling 的接口:
+        forward(x[B, in_channels, H, W]) -> [B, out_channels, scale*H, scale*W]
+
+    当 up_type != "official" 时替换 DU1-DU5, 否则保持官方 DUpsampling 不变.
+    """
+
+    def __init__(self, in_channels, out_channels, up_type, scale=2):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, 1, bias=False)
+        self.up = build_upsample(up_type, out_channels, scale=scale)
+
+    def forward(self, x):
+        x = self.conv(x)
+        return self.up(x)
+
+
 class ChannelAttentionModule(nn.Module):
     def __init__(self, in_planes, ratio=16):
         super(ChannelAttentionModule, self).__init__()
@@ -801,10 +826,27 @@ class Mymodel(nn.Module):
             drop_rate=0., attn_drop_rate=0., drop_path_rate=0.1,
             ape=False, patch_norm=True,
             use_checkpoint=False, fused_window_process=False,
+            # [新增] 可插拔模块开关, 默认值保持官方等价
+            up_type="official",       # official | bilinear | dysample | carafe
+            conv_type="official",     # official | large_kernel | parallel_local
+            fusion_type="concat",     # concat | cross_scale
+            m1_src=None,              # None | "same" | "hetero"
+            m1_pos=None,              # None | "p1" (输入端 128×128)
+            m1_factor_ch=4,
+            m1_lu_ch=6,
+            use_sobel=True,           # Sobel 边界引导分支开关
     ):
         super(Mymodel, self).__init__()
         self.num_classes = num_classes
         self.add_output = add_output
+        self.up_type = up_type
+        self.conv_type = conv_type
+        self.fusion_type = fusion_type
+        self.use_sobel = use_sobel
+        self.m1_src = m1_src
+        self.m1_pos = m1_pos
+        self.m1_factor_ch = m1_factor_ch
+        self.m1_lu_ch = m1_lu_ch
 
         if norm_layer is None:
             norm_layer = nn.BatchNorm2d
@@ -958,31 +1000,38 @@ class Mymodel(nn.Module):
         )
         self.ronghe4_cbam = CBAM(2048)
 
-        self.DU1 = DUpsampling(2048, 1024)
-        self.up1 = torch.nn.Sequential(
-            nn.Conv2d(kernel_size=(1, 1), in_channels=1024 + 1024, out_channels=1024),
-            nn.BatchNorm2d(1024),
-            nn.ReLU(),
-        )
+        # [新增] DU1-DU5 可插拔上采样; official 保持 DUpsampling, 其他走 _ChannelChangeUpsample
+        def _du(in_ch, out_ch):
+            if self.up_type == "official":
+                return DUpsampling(in_ch, out_ch)
+            return _ChannelChangeUpsample(in_ch, out_ch, self.up_type)
 
-        self.DU2 = DUpsampling(1024, 512)
-        self.up2 = torch.nn.Sequential(
-            nn.Conv2d(kernel_size=(1, 1), in_channels=512 + 512, out_channels=512),
-            nn.BatchNorm2d(512),
-            nn.ReLU(),
-        )
+        self.DU1 = _du(2048, 1024)
+        self.DU2 = _du(1024, 512)
+        self.DU3 = _du(512, 256)
+        self.DU4 = _du(256, 128)
+        self.DU5 = _du(128, 64)
 
-        self.DU3 = DUpsampling(512, 256)
-        self.up3 = torch.nn.Sequential(
-            nn.Conv2d(kernel_size=(1, 1), in_channels=256 + 256, out_channels=256),
-            nn.BatchNorm2d(256),
-            nn.ReLU(),
-        )
+        # [新增] up1-up3 可插拔融合卷积; official 保持 1×1 Conv+BN+ReLU
+        def _up(in_ch, out_ch, level):
+            if self.conv_type == "official":
+                return torch.nn.Sequential(
+                    nn.Conv2d(kernel_size=(1, 1), in_channels=in_ch, out_channels=out_ch),
+                    nn.BatchNorm2d(out_ch),
+                    nn.ReLU(),
+                )
+            return build_conv(self.conv_type, in_ch, out_ch, level=level)
 
-        self.DU4 = DUpsampling(256, 128)
-        self.DU5 = DUpsampling(128, 64)
+        self.up1 = _up(1024 + 1024, 1024, 0)
+        self.up2 = _up(512 + 512, 512, 1)
+        self.up3 = _up(256 + 256, 256, 2)
 
-        self.sobel_x1, self.sobel_y1 = get_sobel(in_chans, 1)  # [适配] 6 -> in_chans
+        # [新增] 边界引导分支可按开关关闭; 关闭时不构建参数, 避免无效参数进入优化器
+        if use_sobel:
+            self.sobel_x1, self.sobel_y1 = get_sobel(in_chans, 1)  # [适配] 6 -> in_chans
+        else:
+            self.sobel_x1 = None
+            self.sobel_y1 = None
 
         self.gam_zz = GAM_Attention(64, 64)
         self.ronghe = torch.nn.Sequential(
@@ -990,6 +1039,26 @@ class Mymodel(nn.Module):
             nn.BatchNorm2d(64),
             nn.ReLU(),
         )
+
+        # [新增] cross_scale 融合: 对 layer1-layer4 做跨级多头注意力, 零门控恒等启动
+        self.fusion = build_fusion(self.fusion_type, dim=256, num_heads=4,
+                                   levels=4, channels=[256, 512, 1024, 2048])
+
+        # [新增] M1 输入端 因子×LU 交叉注意力 (out_ch=64 与解码末端对齐).
+        # 注意力在 32×32 (1/4 分辨率) 上计算, 避免 128×128 下 16384 token 的显存爆炸;
+        # 输出随后上采样回解码分辨率, 再做门控残差叠加.
+        self.m1 = None
+        self.m1_target_hw = (32, 32)
+        if self.m1_src is not None:
+            if self.m1_pos != "p1":
+                raise ValueError(
+                    f"CTHBNet 的 m1_pos 仅支持 'p1'(输入端 128×128), 收到 {self.m1_pos!r}"
+                )
+            self.m1 = InputFactorLUCrossAttn(
+                factor_ch=self.m1_factor_ch, lu_ch=self.m1_lu_ch,
+                out_ch=64, target_hw=self.m1_target_hw, num_heads=4,
+                dropout=drop_rate, src=self.m1_src,
+            )
 
         if add_output:
             self.conv_final1 = nn.Conv2d(filters_base, num_classes, 1)
@@ -1092,14 +1161,28 @@ class Mymodel(nn.Module):
         rh4 = self.ronghe4_cbam(rh4)
         layer4 = rh4
 
+        # [新增] cross_scale 融合: 对 layer1-layer4 做跨级注意力, 零门控恒等启动
+        layer1, layer2, layer3, layer4 = self.fusion([layer1, layer2, layer3, layer4])
+
         up1 = self.up1(torch.cat([self.DU1(layer4), layer3], dim=1))
         up2 = self.up2(torch.cat([self.DU2(up1), layer2], dim=1))
         up3 = self.up3(torch.cat([self.DU3(up2), layer1], dim=1))
         up4 = self.DU4(up3)
         up4 = self.DU5(up4)
-        s1 = run_sobel(self.sobel_x1, self.sobel_y1, x)  # [适配] 官方笔误 x1 -> x
-        x_out = up4 * s1
+        if self.use_sobel:
+            s1 = run_sobel(self.sobel_x1, self.sobel_y1, x)  # [适配] 官方笔误 x1 -> x
+            x_out = up4 * s1
+        else:
+            x_out = up4
         x_out = self.gam_zz(x_out)
+
+        # [新增] M1 输入端 因子×LU 交叉注意力, 门控残差叠加到解码末端特征
+        if self.m1 is not None:
+            delta = self.m1(x)
+            if delta.shape[-2:] != x_out.shape[-2:]:
+                delta = F.interpolate(delta, size=x_out.shape[-2:],
+                                      mode="bilinear", align_corners=False)
+            x_out = x_out + delta
 
         if self.add_output:
 

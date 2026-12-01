@@ -515,6 +515,13 @@ model:
     window_size: 8
     mlp_ratio: 4.0
     drop_path_rate: 0.1
+    # [新增] 可插拔模块开关, 默认保持官方等价
+    up_type: "official"    # official(默认) | bilinear | dysample | carafe
+    conv_type: "official"  # official(默认) | large_kernel | parallel_local
+    fusion_type: "concat"  # concat(默认) | cross_scale
+    m1_src: null           # null | "same" | "hetero"
+    m1_pos: null           # null | "p1"(输入端, 32×32 注意力后上采样回 128×128)
+    use_sobel: true        # Sobel 边界引导分支开关
 
   # TNet: 官方实现(models/tnet.py), 结构与官方默认值一致;
   # pretrained=False: 本项目 10 通道输入且从零训练, 官方 ImageNet 预训练权重不可直接使用
