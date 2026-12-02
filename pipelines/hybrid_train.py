@@ -864,6 +864,12 @@ _TRANSUNET_OVERRIDE_KEYS = {
 }
 
 
+# 可插拔模块扫描 (HYBRID_CTHBNET_LIST) 允许透传的 cthbnet 配置键
+_CTHBNET_OVERRIDE_KEYS = {
+    "up_type", "conv_type", "fusion_type", "m1_src", "m1_pos", "use_sobel",
+}
+
+
 def _parse_transunet_spec(spec: str) -> Dict[str, Any]:
     """解析一档 transunet 覆写, 如 "up_type=dysample+parallel_local=1" -> {...}。
 
@@ -882,6 +888,37 @@ def _parse_transunet_spec(spec: str) -> Dict[str, Any]:
         if key not in _TRANSUNET_OVERRIDE_KEYS:
             raise ValueError(
                 f"HYBRID_TRANSUNET_LIST 不支持的键: {key!r}, 可选键为 {sorted(_TRANSUNET_OVERRIDE_KEYS)}"
+            )
+        low = value.lower()
+        if low in ("1", "true", "yes", "on"):
+            overrides[key] = True
+        elif low in ("0", "false", "no", "off"):
+            overrides[key] = False
+        elif value.lstrip("-").isdigit():
+            overrides[key] = int(value)
+        else:
+            overrides[key] = value
+    return overrides
+
+
+def _parse_cthbnet_spec(spec: str) -> Dict[str, Any]:
+    """解析一档 cthbnet 覆写, 如 "up_type=dysample" -> {"up_type": "dysample"}.
+
+    档内多个键用 "+" 连接 (如 "m1_src=same+m1_pos=p1"); "baseline" 或空串表示不加覆写.
+    值自动转换为 bool / int / str, 便于在 shell 中书写.
+    """
+    spec = spec.strip()
+    if not spec or spec.lower() == "baseline":
+        return {}
+    overrides: Dict[str, Any] = {}
+    for item in spec.split("+"):
+        if not item.strip():
+            continue
+        key, _, value = item.partition("=")
+        key, value = key.strip(), value.strip()
+        if key not in _CTHBNET_OVERRIDE_KEYS:
+            raise ValueError(
+                f"HYBRID_CTHBNET_LIST 不支持的键: {key!r}, 可选键为 {sorted(_CTHBNET_OVERRIDE_KEYS)}"
             )
         low = value.lower()
         if low in ("1", "true", "yes", "on"):
@@ -1052,6 +1089,11 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
     - 强制重训: HYBRID_FORCE_RETRAIN=1 忽略已有条目, 生成新时间戳全新训练
 
     环境变量按优先级从高到低:
+    - HYBRID_CTHBNET_LOSS_LIST="tversky,focal_tversky,combo,unified_focal"
+        只训 cthbnet, 逐档替换 training.loss_type (可含 original 作基线);
+        配合 HYBRID_CTHBNET_LOSS_SEEDS="0,1,2" 实现每档多 seed 重复.
+    - HYBRID_CTHBNET_LIST="baseline,up_type=dysample,conv_type=parallel_local"
+        按档依次覆写 cthbnet 可插拔结构开关 (档内多键用 "+"), 用于结构模块消融.
     - HYBRID_TRANSUNET_LIST="baseline,up_type=dysample,resblock_type=convnext,use_m1=1"
         按档依次覆写 transunet 可插拔模块开关 (档内多键用 "+"), 用于模块扫描/消融;
         第一档不加覆写时训练全部 basemodel 作基线, 后续档只训 transunet 变体。
@@ -1070,6 +1112,7 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
     """
     config_path = config_path or os.path.join("configs", "hybridTrainConfig.yaml")
     loss_list_str = os.environ.get("HYBRID_CTHBNET_LOSS_LIST") or None
+    cthbnet_list_str = os.environ.get("HYBRID_CTHBNET_LIST") or None
     transunet_list_str = os.environ.get("HYBRID_TRANSUNET_LIST") or None
     attn_list_str = os.environ.get("HYBRID_ATTN_LIST") or None
     r1_list_str = os.environ.get("HYBRID_RATIO_LIST") or None
@@ -1105,6 +1148,30 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
                     resume_timestamp=resume_ts,
                 )
                 runner.mark_done(spec_sig)
+    elif cthbnet_list_str:
+        # CTHBNet 可插拔结构模块扫描 (up_type / conv_type / fusion_type / m1 / use_sobel):
+        # 每档只训 cthbnet (idx=0 => train_seed=base+0), 使 baseline 与各变体共用同一
+        # train_seed, 避免把 seed 差异混进模块效应; 其余模型横向对比请另起一次(不带本变量)。
+        specs = [s.strip() for s in cthbnet_list_str.split(",") if s.strip()]
+        module_overrides = _load_module_overrides(get_yaml(config_path))
+        seed = _current_seed(config_path)
+        runner = _ResumeRunner(f"cthbnet_list:{cthbnet_list_str}", seed)
+        for idx, spec in enumerate(specs):
+            overrides = _parse_cthbnet_spec(spec)
+            bs_ov, lr_ov = _resolve_module_override(module_overrides, spec)
+            resume_ts = runner.get(spec)   # spec 原文即 spec_signature
+            print(f"\n########## [cthbnet 模块扫描 {idx + 1}/{len(specs)}] "
+                  f"{spec} -> {overrides or '默认(无覆写)'}"
+                  f"{_fmt_hparam_override(bs_ov, lr_ov)} ##########")
+            hybrid_train_pipeline(
+                config_path,
+                model_list=["cthbnet"],
+                model_config_overrides={"cthbnet": overrides},
+                batch_size_override=bs_ov,
+                learning_rate_override=lr_ov,
+                resume_timestamp=resume_ts,
+            )
+            runner.mark_done(spec)
     elif transunet_list_str:
         # 每档只训 transunet (idx=0 => train_seed=base+0), 使 baseline 与各变体共用同一
         # train_seed, 避免把 seed 差异混进模块效应; 5-base 横向对比请另起一次(不带本变量)。
