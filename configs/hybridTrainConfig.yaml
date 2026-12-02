@@ -11,7 +11,7 @@ profile: "server"
 
 # 混合训练集专属配置
 hybrid:
-  model_list: ["attunet", "segformer", "vit", "swin", "transunet"] # 依次训练的模型
+  model_list: ["attunet", "segformer", "transunet", "vit", "swin", "cthbnet", "tnet", "lightformer", "lwganet"] # 依次训练的模型
   # 推导链: 由下面 4 个参数算出数据增强配额, 再以增强后变化样本数为基准算未变化样本数。
   #   raw_1015 = round(r1 × a), raw_1520 = round(r2 × b)        (a/b 为 train+val 变化池容量)
   #   Q = round(N × r_cu / (1 + r_cu))                          (目标增强后变化总数)
@@ -121,8 +121,8 @@ sweep:
   # 扫描阶段推理批大小 / DataLoader 并行进程数.
   # 留空(删除该行)则回退: batch_size 取 data.batch_size_overrides[profile] 最大值,
   # num_workers 取 data.num_workers_overrides[profile]; 不再复用 validation.batch_size(=1).
-  batch_size: 8
-  num_workers: 4
+  batch_size: 2
+  num_workers: 0
 
 # 验证结果归档路径 (模板变量: {model_name} / {run_timestamp})
 result:
@@ -161,8 +161,8 @@ data:
       cthbnet: 32
       tnet: 32
       afamamba: 32
-      lightformer: 64
-      lwganet: 64
+      lightformer: 32
+      lwganet: 32
   # 按「机器档位」的 DataLoader 进程数, 与顶层 profile 联动.
   # 本机(Windows) 用 spawn: 建 worker 需把整个内存数据集序列化过去(实测 ~8.5s/DataLoader),
   # 而本机 batch 只有 1~8、__getitem__ 仅做索引, worker 无收益 => 0(主进程加载);
@@ -414,7 +414,7 @@ optimizer:
     cthbnet:
       {
         name: "adam",
-        learning_rate: 0.0001,
+        learning_rate: 0.00025,
         weight_decay: 0.00001,
         beta_1: 0.9,
         amsgrad: false,
@@ -444,10 +444,10 @@ optimizer:
     lightformer:
       {
         name: "adamw",
-        learning_rate: 0.003,
-        backbone_learning_rate: 0.0003,
+        learning_rate: 0.0028,
+        backbone_learning_rate: 0.0014,
         backbone_weight_decay: 0.01,
-        eta_min: 0.000001,
+        eta_min: 0.00002,
         weight_decay: 0.01,
         beta_1: 0.9,
         amsgrad: false,
@@ -457,8 +457,8 @@ optimizer:
     lwganet:
       {
         name: "adamw",
-        learning_rate: 0.0004,
-        backbone_learning_rate: 0.0004,
+        learning_rate: 0.00057,
+        backbone_learning_rate: 0.00057,
         backbone_weight_decay: 0.01,
         eta_min: 0.00002,
         weight_decay: 0.01,

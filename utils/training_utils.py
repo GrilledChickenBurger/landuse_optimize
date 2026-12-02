@@ -643,6 +643,72 @@ def get_original_loss_fn(model_type: str):
 
 #     return 1 - ((2. * intersection + smooth) / (i_flat.sum() + t_flat.sum() + smooth))
 
+# ============================================================
+# 类别不平衡损失 (4.3 文献复核 → CTHBNet loss_type 消融)
+# 输入约定与 cal_loss 一致: output 为 logits [B,1,H,W], target 为 0/1 [B,1,H,W]
+# ============================================================
+
+def _tversky_index(pred: torch.Tensor, target: torch.Tensor,
+                   alpha: float, beta: float, smooth: float = 1.0) -> torch.Tensor:
+    """Tversky 指数 (soft, 逐样本). alpha 惩罚 FP, beta 惩罚 FN.
+    beta > 0.5 时偏向召回 (漏检代价更高)."""
+    pred = pred.float()
+    target = target.float()
+    tp = (pred * target).sum(dim=(2, 3))
+    fp = (pred * (1 - target)).sum(dim=(2, 3))
+    fn = ((1 - pred) * target).sum(dim=(2, 3))
+    return (tp + smooth) / (tp + alpha * fp + beta * fn + smooth)  # [B,1]
+
+
+def cal_loss_tversky(output: torch.Tensor, target: torch.Tensor,
+                     alpha: float = 0.3, beta: float = 0.7, smooth: float = 1.0) -> torch.Tensor:
+    """Tversky Loss (Salehi et al., 2017). beta=0.7 偏向召回, 直接针对漏检."""
+    prob = torch.sigmoid(output)
+    ti = _tversky_index(prob, target, alpha, beta, smooth)
+    return 1.0 - ti.mean()
+
+
+def cal_loss_focal_tversky(output: torch.Tensor, target: torch.Tensor,
+                           alpha: float = 0.3, beta: float = 0.7,
+                           gamma: float = 4.0 / 3.0, smooth: float = 1.0) -> torch.Tensor:
+    """Focal Tversky (Abraham & Khan, ISBI 2019). (1-TI)^gamma 强化难例."""
+    prob = torch.sigmoid(output)
+    ti = _tversky_index(prob, target, alpha, beta, smooth)
+    return ((1.0 - ti) ** gamma).mean()
+
+
+def cal_loss_combo(output: torch.Tensor, target: torch.Tensor,
+                   ce_weight: float = 0.5, dice_weight: float = 0.5) -> torch.Tensor:
+    """Combo Loss (Taghanaki et al., MedIA 2019): 加权 BCE + Dice, 同时惩罚 FP/FN."""
+    ce = F.binary_cross_entropy_with_logits(output, target.float(), reduction="mean")
+    prob = torch.sigmoid(output)
+    dl = dice_loss(prob, target)
+    return ce_weight * ce + dice_weight * dl
+
+
+def cal_loss_unified_focal(output: torch.Tensor, target: torch.Tensor,
+                           lam: float = 0.5, gamma: float = 0.5,
+                           delta: float = 0.6) -> torch.Tensor:
+    """Unified Focal Loss (Yeung et al., CMPB 2022, arXiv:2102.04525).
+
+    对称 Unified Focal 的分量形式, 单超参 lam 平衡两族:
+        L = lam * (asymmetric focal, delta 偏向正类) + (1 - lam) * (asymmetric focal Tversky)
+    gamma 控制易样本抑制, delta>0.5 把权重偏向稀有的变化(正)类.
+    """
+    target = target.float()
+    prob = torch.sigmoid(output)
+    # --- asymmetric focal (正类聚焦) ---
+    ce = F.binary_cross_entropy_with_logits(output, target, reduction="none")  # [B,1,H,W]
+    p_t = torch.exp(-ce)
+    focal_w = (1 - p_t) ** gamma
+    alpha_w = delta * target + (1 - delta) * (1 - target)
+    asym_focal = (alpha_w * focal_w * ce).mean(dim=(1, 2, 3)).mean()
+    # --- asymmetric focal Tversky ---
+    ti = _tversky_index(prob, target, alpha=1 - delta, beta=delta, smooth=1.0)
+    asym_focal_tversky = ((1.0 - ti) ** gamma).mean()
+    return lam * asym_focal + (1 - lam) * asym_focal_tversky
+
+
 class MetricsMeter(object):
     """
     累积预测和真实标签张量，并在每次更新时计算总体指标

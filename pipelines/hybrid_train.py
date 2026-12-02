@@ -27,6 +27,8 @@ from utils.tools import ensure_folder, get_yaml
 from utils.training_utils import (
     get_optimizer, ExpoAverageMeter, cal_loss, MetricsMeter,
     get_original_loss_fn, Lookahead,
+    cal_loss_tversky, cal_loss_focal_tversky, cal_loss_combo,
+    cal_loss_unified_focal,
 )
 from pipelines.train import process_batch, visualize_outputs
 
@@ -63,6 +65,15 @@ def _metric_score(metrics: dict, select_metric: str) -> float:
     raise ValueError("select_metric=%s 不支持从指标字典取分值." % select_metric)
 
 
+# 额外损失函数表 (4.3 不平衡损失消融, 详见 training_utils)
+_EXTRA_LOSS_FNS = {
+    'tversky': cal_loss_tversky,
+    'focal_tversky': cal_loss_focal_tversky,
+    'combo': cal_loss_combo,
+    'unified_focal': cal_loss_unified_focal,
+}
+
+
 def _resolve_loss_fn(config, model_type: str):
     """按 config.training.loss_type 解析损失函数.
 
@@ -76,7 +87,11 @@ def _resolve_loss_fn(config, model_type: str):
         return get_original_loss_fn(model_type)
     if loss_type == 'focal_dice':
         return cal_loss
-    raise ValueError(f"未知的 training.loss_type: {loss_type} (可选 original / focal_dice).")
+    if loss_type in _EXTRA_LOSS_FNS:
+        return _EXTRA_LOSS_FNS[loss_type]
+    raise ValueError(
+        f"未知的 training.loss_type: {loss_type} "
+        f"(可选 original / focal_dice / {' / '.join(sorted(_EXTRA_LOSS_FNS))}).")
 
 
 def _loss_name(config, model_type: str) -> str:
@@ -737,6 +752,8 @@ def hybrid_train_pipeline(config_path: str, model_list: Optional[List[str]] = No
                           ratio_1520_override: Optional[float] = None,
                           batch_size_override: Optional[int] = None,
                           learning_rate_override: Optional[float] = None,
+                          loss_type_override: Optional[str] = None,
+                          train_seed_override: Optional[int] = None,
                           model_config_overrides: Optional[Dict[str, Dict]] = None) -> None:
     """遍历模型列表, 依次用混合训练集训练.
 
@@ -769,6 +786,10 @@ def hybrid_train_pipeline(config_path: str, model_list: Optional[List[str]] = No
         config.hybrid.ratio_1015 = ratio_1015_override  # 仅内存覆盖, 不落盘
     if ratio_1520_override is not None:
         config.hybrid.ratio_1520 = ratio_1520_override  # 仅内存覆盖, 不落盘
+    if loss_type_override is not None:
+        if loss_type_override not in ('original', 'focal_dice') and loss_type_override not in _EXTRA_LOSS_FNS:
+            raise ValueError(f"未知 loss_type_override: {loss_type_override}")
+        config.training.loss_type = loss_type_override  # 仅内存覆盖, 不落盘
     _apply_model_overrides(config, model_config_overrides)
     model_list = model_list or config.hybrid.model_list
     _apply_hparam_overrides(config, model_list, batch_size_override, learning_rate_override)
@@ -777,7 +798,9 @@ def hybrid_train_pipeline(config_path: str, model_list: Optional[List[str]] = No
     results = []
     # 训练种子基值: 第 i 个模型用 base + i, 保证同一 base 下各模型独立且整体可复现;
     # 可用环境变量 LU_TRAIN_SEED 覆盖, 便于「同一配置换种子重跑」做稳定性验收.
-    train_seed_base = int(os.environ.get("LU_TRAIN_SEED", int(getattr(config.hybrid, 'train_seed', 0))))
+    # train_seed_override (扫描按档指定) 优先级最高, 使同一损失档可用不同 seed 重复.
+    train_seed_base = int(train_seed_override) if train_seed_override is not None else \
+        int(os.environ.get("LU_TRAIN_SEED", int(getattr(config.hybrid, 'train_seed', 0))))
     for idx, model_type in enumerate(model_list):
         model_seed = train_seed_base + idx
         checkpoint_path = None
@@ -1046,12 +1069,43 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
     新增 LIST 分支接入续训只需 3 行 (实例化 _ResumeRunner + get + mark_done)。
     """
     config_path = config_path or os.path.join("configs", "hybridTrainConfig.yaml")
+    loss_list_str = os.environ.get("HYBRID_CTHBNET_LOSS_LIST") or None
     transunet_list_str = os.environ.get("HYBRID_TRANSUNET_LIST") or None
     attn_list_str = os.environ.get("HYBRID_ATTN_LIST") or None
     r1_list_str = os.environ.get("HYBRID_RATIO_LIST") or None
     r2_list_str = os.environ.get("HYBRID_RATIO1520_LIST") or None
 
-    if transunet_list_str:
+    if loss_list_str:
+        # CTHBNet 损失函数消融 (4.3 结论: 损失是第一杠杆):
+        #   HYBRID_CTHBNET_LOSS_LIST="tversky,focal_tversky,combo,unified_focal"  (可含 "original" 作基线)
+        #   HYBRID_CTHBNET_LOSS_SEEDS="0,1,2"  每档重复 N 次换 seed (默认仅 seed=0 一次)
+        # 每档只训 cthbnet (idx=0 => train_seed=base+0 = base), 仅改 training.loss_type,
+        # 其余结构/超参全部沿用 cthbnet 服务器档 (bs=32/lr=2.5e-4), 保证单一变量归因。
+        losses = [s.strip() for s in loss_list_str.split(",") if s.strip()]
+        for lt in losses:
+            if lt not in ('original', 'focal_dice') and lt not in _EXTRA_LOSS_FNS:
+                raise ValueError(f"HYBRID_CTHBNET_LOSS_LIST 未知损失: {lt}")
+        seeds_str = os.environ.get("HYBRID_CTHBNET_LOSS_SEEDS", "0")
+        seeds = [int(s) for s in seeds_str.split(",") if s.strip()]
+        runner = _ResumeRunner(f"cthbnet_loss:{loss_list_str}@seeds:{seeds_str}", _current_seed(config_path))
+        total = len(losses) * len(seeds)
+        step = 0
+        for lt in losses:
+            for sd in seeds:
+                step += 1
+                spec_sig = f"loss={lt}@seed={sd}"
+                resume_ts = runner.get(spec_sig)
+                print(f"\n########## [cthbnet 损失消融 {step}/{total}] "
+                      f"loss_type={lt}  train_seed={sd} ##########")
+                hybrid_train_pipeline(
+                    config_path,
+                    model_list=["cthbnet"],
+                    loss_type_override=lt,
+                    train_seed_override=sd,
+                    resume_timestamp=resume_ts,
+                )
+                runner.mark_done(spec_sig)
+    elif transunet_list_str:
         # 每档只训 transunet (idx=0 => train_seed=base+0), 使 baseline 与各变体共用同一
         # train_seed, 避免把 seed 差异混进模块效应; 5-base 横向对比请另起一次(不带本变量)。
         specs = [s.strip() for s in transunet_list_str.split(",") if s.strip()]
