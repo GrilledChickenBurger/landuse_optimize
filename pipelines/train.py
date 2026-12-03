@@ -428,7 +428,7 @@ def process_batch(data_pack: List[torch.Tensor], model: nn.Module, device: torch
     else:
         loss = tUtils.cal_loss(outputs, diff)
     # [适配] 支持多输出模型 (如 AfaMamba 训练态返回主头 + 4 辅助头):
-    # 损失函数负责处理 tuple/list, 用于指标/可视化的 outputs 统一取主头 (第一个).
+    # 损失函数收原始输出 (含 tuple, 自行解包); 用于指标/可视化的 outputs 统一取主头 (第一个).
     if isinstance(outputs, (tuple, list)):
         outputs = outputs[0]
     return loss, outputs, diff
