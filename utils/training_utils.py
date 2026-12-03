@@ -699,13 +699,15 @@ def cal_loss_unified_focal(output: torch.Tensor, target: torch.Tensor,
     prob = torch.sigmoid(output)
     # --- asymmetric focal (正类聚焦) ---
     ce = F.binary_cross_entropy_with_logits(output, target, reduction="none")  # [B,1,H,W]
-    p_t = torch.exp(-ce)
+    # 数值稳定: gamma<1 时 d(1-p_t)^gamma/dp_t 在 p_t→1 处发散, autograd 会得到 inf*0=NaN.
+    # 将 p_t 夹到 [eps, 1-eps], 导数变为有限值, 不影响饱和区的实际取值 (ce 已趋于 0).
+    p_t = torch.exp(-ce).clamp(min=1e-6, max=1.0 - 1e-6)
     focal_w = (1 - p_t) ** gamma
     alpha_w = delta * target + (1 - delta) * (1 - target)
     asym_focal = (alpha_w * focal_w * ce).mean(dim=(1, 2, 3)).mean()
     # --- asymmetric focal Tversky ---
     ti = _tversky_index(prob, target, alpha=1 - delta, beta=delta, smooth=1.0)
-    asym_focal_tversky = ((1.0 - ti) ** gamma).mean()
+    asym_focal_tversky = ((1.0 - ti.clamp(max=1.0 - 1e-6)) ** gamma).mean()
     return lam * asym_focal + (1 - lam) * asym_focal_tversky
 
 

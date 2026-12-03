@@ -1091,7 +1091,8 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
     环境变量按优先级从高到低:
     - HYBRID_CTHBNET_LOSS_LIST="tversky,focal_tversky,combo,unified_focal"
         只训 cthbnet, 逐档替换 training.loss_type (可含 original 作基线);
-        配合 HYBRID_CTHBNET_LOSS_SEEDS="0,1,2" 实现每档多 seed 重复.
+        配合 HYBRID_CTHBNET_LOSS_SEEDS="0,1,2" 实现每档多 seed 重复;
+        可选 HYBRID_CTHBNET_LOSS_LRS="0.0001,0.001" 在同一损失上并列多个学习率.
     - HYBRID_CTHBNET_LIST="baseline,up_type=dysample,conv_type=parallel_local"
         按档依次覆写 cthbnet 可插拔结构开关 (档内多键用 "+"), 用于结构模块消融.
     - HYBRID_TRANSUNET_LIST="baseline,up_type=dysample,resblock_type=convnext,use_m1=1"
@@ -1130,24 +1131,33 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
                 raise ValueError(f"HYBRID_CTHBNET_LOSS_LIST 未知损失: {lt}")
         seeds_str = os.environ.get("HYBRID_CTHBNET_LOSS_SEEDS", "0")
         seeds = [int(s) for s in seeds_str.split(",") if s.strip()]
-        runner = _ResumeRunner(f"cthbnet_loss:{loss_list_str}@seeds:{seeds_str}", _current_seed(config_path))
-        total = len(losses) * len(seeds)
+        # 可选: 同一损失在多个学习率上重复 (HYBRID_CTHBNET_LOSS_LRS="0.0001,0.001")
+        # 留空则沿用 cthbnet 服务器档 lr (2.5e-4), 与损失消融为单一变量。
+        lrs_str = (os.environ.get("HYBRID_CTHBNET_LOSS_LRS") or "").strip()
+        lrs = [float(x) for x in lrs_str.split(",") if x.strip()] if lrs_str else [None]
+        runner = _ResumeRunner(
+            f"cthbnet_loss:{loss_list_str}@lrs:{lrs_str or 'default'}@seeds:{seeds_str}",
+            _current_seed(config_path))
+        total = len(losses) * len(lrs) * len(seeds)
         step = 0
         for lt in losses:
-            for sd in seeds:
-                step += 1
-                spec_sig = f"loss={lt}@seed={sd}"
-                resume_ts = runner.get(spec_sig)
-                print(f"\n########## [cthbnet 损失消融 {step}/{total}] "
-                      f"loss_type={lt}  train_seed={sd} ##########")
-                hybrid_train_pipeline(
-                    config_path,
-                    model_list=["cthbnet"],
-                    loss_type_override=lt,
-                    train_seed_override=sd,
-                    resume_timestamp=resume_ts,
-                )
-                runner.mark_done(spec_sig)
+            for lr in lrs:
+                for sd in seeds:
+                    step += 1
+                    spec_sig = f"loss={lt}@lr={lr}@seed={sd}"
+                    resume_ts = runner.get(spec_sig)
+                    print(f"\n########## [cthbnet 损失消融 {step}/{total}] "
+                          f"loss_type={lt}  lr={lr if lr is not None else 'default'}  "
+                          f"train_seed={sd} ##########")
+                    hybrid_train_pipeline(
+                        config_path,
+                        model_list=["cthbnet"],
+                        loss_type_override=lt,
+                        learning_rate_override=lr,
+                        train_seed_override=sd,
+                        resume_timestamp=resume_ts,
+                    )
+                    runner.mark_done(spec_sig)
     elif cthbnet_list_str:
         # CTHBNet 可插拔结构模块扫描 (up_type / conv_type / fusion_type / m1 / use_sobel):
         # 每档只训 cthbnet (idx=0 => train_seed=base+0), 使 baseline 与各变体共用同一
