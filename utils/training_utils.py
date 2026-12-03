@@ -711,6 +711,63 @@ def cal_loss_unified_focal(output: torch.Tensor, target: torch.Tensor,
     return lam * asym_focal + (1 - lam) * asym_focal_tversky
 
 
+def _boundary_band(target: torch.Tensor, kernel_size: int = 3) -> torch.Tensor:
+    """GPU 形态学提取二值变化 mask 的边界带 (3x3 膨胀 - 腐蚀).
+
+    Parameters:
+    -----------
+    - target: 0/1 标签, [B,1,H,W]
+    Returns:
+    - band: 0/1 边界带掩码, 与 target 同形状; 带内为 1
+    """
+    t = target.float()
+    dilate = F.max_pool2d(t, kernel_size=kernel_size, stride=1, padding=kernel_size // 2)
+    erode = -F.max_pool2d(-t, kernel_size=kernel_size, stride=1, padding=kernel_size // 2)
+    return (dilate - erode).clamp(0.0, 1.0)
+
+
+def cal_loss_boundary_bce(output: torch.Tensor, target: torch.Tensor,
+                          band_weight: float = 2.0) -> torch.Tensor:
+    """边界带加权 BCE: 对变化 mask 边界带内的像素 BCE 加权 (1 + band_weight).
+
+    动机: CTHBNet Sobel 末端乘一次已被 2.1 证无效, 此处改从监督角度验证
+    "边界信息是否本身无用" —— 用边界带提取 + 带内加大误分惩罚.
+
+    Parameters:
+    -----------
+    - output: 主头 logits, [B,1,H,W]
+    - target: 0/1 标签, [B,1,H,W]
+    - band_weight: 边界带内像素额外加的 BCE 权重倍数 (2.0 → 带内权重=3x)
+    """
+    band = _boundary_band(target)
+    # weight 给逐像素权重: 带内 = 1 + band_weight, 带外 = 1
+    weight = 1.0 + band_weight * band
+    ce = F.binary_cross_entropy_with_logits(output, target.float(),
+                                            weight=weight, reduction="mean")
+    return ce
+
+
+def cal_loss_edge_aux_bce(output, target: torch.Tensor,
+                          edge_weight: float = 1.0) -> torch.Tensor:
+    """Contour 边界辅助监督 (edge_aux): 主头 BCE + λ·边界头 BCE(边界标签).
+
+    恢复官方 CTHBNet 被裁掉的 contour 监督 (LossMymodel 权重 [1,1,1] 中的
+    criterion2): 模型训练态返回 (main_logits, edge_logits), 对 edge_logits
+    用形态学边界带标签做监督.
+
+    Parameters:
+    -----------
+    - output: (main_logits, edge_logits) tuple, 均 [B,1,H,W]
+    - target: 0/1 标签, [B,1,H,W]
+    - edge_weight: 边界辅助损失的权重, 默认 1.0 (对齐官方 [1,1,1])
+    """
+    main_logits, edge_logits = output
+    band = _boundary_band(target)
+    ce_main = F.binary_cross_entropy_with_logits(main_logits, target.float())
+    ce_edge = F.binary_cross_entropy_with_logits(edge_logits, band)
+    return ce_main + edge_weight * ce_edge
+
+
 class MetricsMeter(object):
     """
     累积预测和真实标签张量，并在每次更新时计算总体指标

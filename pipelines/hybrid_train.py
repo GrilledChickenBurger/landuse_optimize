@@ -29,6 +29,7 @@ from utils.training_utils import (
     get_original_loss_fn, Lookahead,
     cal_loss_tversky, cal_loss_focal_tversky, cal_loss_combo,
     cal_loss_unified_focal,
+    cal_loss_boundary_bce, cal_loss_edge_aux_bce,
 )
 from pipelines.train import process_batch, visualize_outputs
 
@@ -71,6 +72,7 @@ _EXTRA_LOSS_FNS = {
     'focal_tversky': cal_loss_focal_tversky,
     'combo': cal_loss_combo,
     'unified_focal': cal_loss_unified_focal,
+    'boundary_bce': cal_loss_boundary_bce,
 }
 
 
@@ -528,9 +530,15 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
         print(f"学习率调度: warmup {warmup_epochs} epoch ({warmup_steps} 步)"
               + (f" + cosine → min_lr={min_lr} (总 {total_steps} 步)" if use_cosine else " (无 cosine)"))
 
-    # 损失函数: 由 config.training.loss_type 决定 (original / focal_dice)
-    loss_fn = _resolve_loss_fn(config, model_type)
-    print(f"损失函数: {_loss_name(config, model_type)}")
+    # 损失函数: 由 config.training.loss_type 决定 (original / focal_dice / 额外消融损失);
+    # edge_aux 模式强制用边界辅助监督损失 (含主头 BCE), 模型返回 tuple 由 process_batch 处理.
+    model_cfg = getattr(config.model, model_type, None)
+    if getattr(model_cfg, 'edge_aux', False):
+        loss_fn = cal_loss_edge_aux_bce
+    else:
+        loss_fn = _resolve_loss_fn(config, model_type)
+    print(f"损失函数: {_loss_name(config, model_type)}"
+          + (" [edge_aux]" if getattr(model_cfg, 'edge_aux', False) else ""))
 
     # 3. 输出目录 (model_name 不同自动分目录)
     checkpoint_dir = train_config.checkpoint_dir.format(model_name=model_type, run_timestamp=run_timestamp)
@@ -881,6 +889,7 @@ _TRANSUNET_OVERRIDE_KEYS = {
 # 可插拔模块扫描 (HYBRID_CTHBNET_LIST) 允许透传的 cthbnet 配置键
 _CTHBNET_OVERRIDE_KEYS = {
     "up_type", "conv_type", "fusion_type", "m1_src", "m1_pos", "use_sobel",
+    "fusion_attn_type", "edge_aux",
 }
 
 

@@ -34,7 +34,7 @@ import numpy as np
 import torch.utils.checkpoint as checkpoint
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 
-from .decoder_ops import build_upsample, build_conv, build_fusion
+from .decoder_ops import build_upsample, build_conv, build_fusion, build_fusion_attn
 from .fusion import InputFactorLUCrossAttn
 
 try:
@@ -636,56 +636,6 @@ class _ChannelChangeUpsample(nn.Module):
         return self.up(x)
 
 
-class ChannelAttentionModule(nn.Module):
-    def __init__(self, in_planes, ratio=16):
-        super(ChannelAttentionModule, self).__init__()
-        self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.max_pool = nn.AdaptiveMaxPool2d(1)
-
-        self.fc1   = nn.Conv2d(in_planes, in_planes // ratio, 1, bias=False)
-        self.relu1 = nn.ReLU()
-        self.fc2   = nn.Conv2d(in_planes // ratio, in_planes, 1, bias=False)
-
-        self.sigmoid = nn.Sigmoid()
-
-    def forward(self, x):
-        avg_out = self.fc2(self.relu1(self.fc1(self.avg_pool(x))))
-        max_out = self.fc2(self.relu1(self.fc1(self.max_pool(x))))
-        out = avg_out + max_out
-        return self.sigmoid(out)
-
-
-class SpatialAttentionModule(nn.Module):
-    def __init__(self, kernel_size=7):
-        super(SpatialAttentionModule, self).__init__()
-
-        assert kernel_size in (3, 7), 'kernel size must be 3 or 7'
-        padding = 3 if kernel_size == 7 else 1
-
-        self.conv1 = nn.Conv2d(2, 1, kernel_size, padding=padding, bias=False)
-        self.sigmoid = nn.Sigmoid()
-
-    def forward(self, x):
-        avg_out = torch.mean(x, dim=1, keepdim=True)
-        max_out, _ = torch.max(x, dim=1, keepdim=True)
-        x = torch.cat([avg_out, max_out], dim=1)
-        x = self.conv1(x)
-        return self.sigmoid(x)
-
-
-class CBAM(nn.Module):
-    def __init__(self, channel):
-        super(CBAM, self).__init__()
-        self.channel_attention = ChannelAttentionModule(channel)
-        self.spatial_attention = SpatialAttentionModule()
-
-    def forward(self, x):
-        out = self.channel_attention(x) * x
-        # print('outchannels:{}'.format(out.shape))
-        out = self.spatial_attention(out) * out
-        return out
-
-
 class GAM_Attention(nn.Module):
     def __init__(self, in_channels, out_channels, rate=4):
         super(GAM_Attention, self).__init__()
@@ -835,6 +785,8 @@ class Mymodel(nn.Module):
             m1_factor_ch=4,
             m1_lu_ch=6,
             use_sobel=True,           # Sobel 边界引导分支开关
+            fusion_attn_type="cbam",  # cbam | eca | coord_attn | strip_pool (ronghe 融合点增强算子)
+            edge_aux=False,           # 训练态返回 (x_out1, x_out2) 用于 contour 边界监督
     ):
         super(Mymodel, self).__init__()
         self.num_classes = num_classes
@@ -843,6 +795,8 @@ class Mymodel(nn.Module):
         self.conv_type = conv_type
         self.fusion_type = fusion_type
         self.use_sobel = use_sobel
+        self.fusion_attn_type = fusion_attn_type
+        self.edge_aux = edge_aux
         self.m1_src = m1_src
         self.m1_pos = m1_pos
         self.m1_factor_ch = m1_factor_ch
@@ -974,7 +928,7 @@ class Mymodel(nn.Module):
             nn.BatchNorm2d(256),
             nn.ReLU(),
         )
-        self.ronghe1_cbam = CBAM(256)
+        self.ronghe1_cbam = build_fusion_attn(self.fusion_attn_type, 256)
 
         self.ronghe2c_LocalAttention = LocalAttention(512, 16, 2)
         self.ronghe2 = torch.nn.Sequential(
@@ -982,7 +936,7 @@ class Mymodel(nn.Module):
             nn.BatchNorm2d(512),
             nn.ReLU(),
         )
-        self.ronghe2_cbam = CBAM(512)
+        self.ronghe2_cbam = build_fusion_attn(self.fusion_attn_type, 512)
 
         self.ronghe3c_LocalAttention = LocalAttention(1024, 16, 3)
         self.ronghe3 = torch.nn.Sequential(
@@ -990,7 +944,7 @@ class Mymodel(nn.Module):
             nn.BatchNorm2d(1024),
             nn.ReLU(),
         )
-        self.ronghe3_cbam = CBAM(1024)
+        self.ronghe3_cbam = build_fusion_attn(self.fusion_attn_type, 1024)
 
         self.ronghe4c_LocalAttention = LocalAttention(2048, 16, 4)
         self.ronghe4 = torch.nn.Sequential(
@@ -998,7 +952,7 @@ class Mymodel(nn.Module):
             nn.BatchNorm2d(2048),
             nn.ReLU(),
         )
-        self.ronghe4_cbam = CBAM(2048)
+        self.ronghe4_cbam = build_fusion_attn(self.fusion_attn_type, 2048)
 
         # [新增] DU1-DU5 可插拔上采样; official 保持 DUpsampling, 其他走 _ChannelChangeUpsample
         def _du(in_ch, out_ch):
@@ -1196,6 +1150,10 @@ class Mymodel(nn.Module):
 
         # [适配] 只返回主分割分支的单通道 logits, 供项目 BCE/Dice 训练循环使用;
         # x_out2 / x_out3 为官方边界/距离辅助头, 参数保留但不返回。
+        # [新增] edge_aux 训练态返回 (x_out1, x_out2): x_out2 为官方 contour 监督头,
+        # 训练循环用边界标签对其加辅助 BCE; eval 仍只返回主头。
+        if self.edge_aux and self.training:
+            return x_out1, x_out2
         return x_out1
 
 

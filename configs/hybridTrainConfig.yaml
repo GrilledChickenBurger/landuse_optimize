@@ -114,6 +114,20 @@ hybrid:
     "up_type=dysample+fusion_type=cross_scale+m1_src=hetero+m1_pos=tok":
       batch_size: 8
       learning_rate: 0.000125
+    # CTHBNet 融合点增强算子消融 (fusion_attn_type: 替换 ronghe1-4 的 CBAM)
+    "fusion_attn_type=eca":
+      batch_size: 32
+      learning_rate: 0.00025
+    "fusion_attn_type=coord_attn":
+      batch_size: 32
+      learning_rate: 0.00025
+    "fusion_attn_type=strip_pool":
+      batch_size: 32
+      learning_rate: 0.00025
+    # CTHBNet 边界辅助监督 (edge_aux: 恢复官方 contour 监督头)
+    "edge_aux=1":
+      batch_size: 32
+      learning_rate: 0.00025
 
 # 最终评测口径 (阈值扫描阶段)
 sweep:

@@ -27,6 +27,7 @@ from .parallel_local import ParallelLocalBlock
 from .concat import ConcatFusion
 from .cross_scale import CrossScaleFusion
 from .high_res_skip import HighResSkipProj
+from .context import build_fusion_attn
 
 # up_type -> 实现类
 UPSAMPLE_REGISTRY = {
@@ -47,6 +48,9 @@ FUSION_REGISTRY = {
     "concat": ConcatFusion,                # 默认, 保持逐级 skip 融合, 不引入跨级交互
     "cross_scale": CrossScaleFusion,       # 新增 3.3 (跨级多头注意力, 零门控恒等启动)
 }
+
+# fusion_attn_type -> 实现类 (融合点增强算子, 自 context.py 挪出注册表)
+from .context import FUSION_ATTN_REGISTRY
 
 
 def build_upsample(up_type: str, in_ch: int, scale: int = 2, **kwargs) -> nn.Module:
