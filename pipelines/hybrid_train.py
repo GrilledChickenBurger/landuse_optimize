@@ -535,10 +535,10 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
     model_cfg = getattr(config.model, model_type, None)
     if getattr(model_cfg, 'edge_aux', False):
         loss_fn = cal_loss_edge_aux_bce
+        print(f"损失函数: edge_aux({cal_loss_edge_aux_bce.__name__})")
     else:
         loss_fn = _resolve_loss_fn(config, model_type)
-    print(f"损失函数: {_loss_name(config, model_type)}"
-          + (" [edge_aux]" if getattr(model_cfg, 'edge_aux', False) else ""))
+        print(f"损失函数: {_loss_name(config, model_type)}")
 
     # 3. 输出目录 (model_name 不同自动分目录)
     checkpoint_dir = train_config.checkpoint_dir.format(model_name=model_type, run_timestamp=run_timestamp)

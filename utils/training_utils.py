@@ -755,15 +755,25 @@ def cal_loss_edge_aux_bce(output, target: torch.Tensor,
     criterion2): 模型训练态返回 (main_logits, edge_logits), 对 edge_logits
     用形态学边界带标签做监督.
 
+    兼容两种输入形态:
+      - 训练态: (main_logits, edge_logits) tuple → 主头 BCE + 边界头 BCE;
+      - 评估态: 仅主头 tensor (forward 在 eval 下只返回主头) → 只算主头 BCE,
+        保证验证/阈值扫描可复用同一 loss_fn.
+
     Parameters:
     -----------
-    - output: (main_logits, edge_logits) tuple, 均 [B,1,H,W]
+    - output: (main_logits, edge_logits) tuple 或 main_logits tensor, 均 [B,1,H,W]
     - target: 0/1 标签, [B,1,H,W]
     - edge_weight: 边界辅助损失的权重, 默认 1.0 (对齐官方 [1,1,1])
     """
-    main_logits, edge_logits = output
-    band = _boundary_band(target)
+    if isinstance(output, (tuple, list)):
+        main_logits, edge_logits = output[0], output[1]
+    else:
+        main_logits, edge_logits = output, None
     ce_main = F.binary_cross_entropy_with_logits(main_logits, target.float())
+    if edge_logits is None:
+        return ce_main
+    band = _boundary_band(target)
     ce_edge = F.binary_cross_entropy_with_logits(edge_logits, band)
     return ce_main + edge_weight * ce_edge
 
