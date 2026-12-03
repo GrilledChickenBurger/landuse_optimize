@@ -727,6 +727,20 @@ def _train_single_model(config, model_type: str, device: torch.device, run_times
         json.dump(result, f, indent=4, ensure_ascii=False)
     print(f"验证结果已保存: {val_json_path}")
 
+    # 磁盘紧张时只保留 best 权重 (HYBRID_KEEP_BEST_ONLY=1): 删除 latest_checkpoint.pth 与
+    # epoch_*.pth, 保留 best_model.pth / val_hybrid.json / 指标报告, 评测与复现不受影响.
+    if os.environ.get("HYBRID_KEEP_BEST_ONLY", "0") == "1":
+        import glob as _glob
+        _freed = 0
+        for _pat in ("latest_checkpoint.pth", "epoch_*.pth"):
+            for _fp in _glob.glob(os.path.join(checkpoint_dir, _pat)):
+                try:
+                    _freed += os.path.getsize(_fp)
+                    os.remove(_fp)
+                except OSError as _e:
+                    print(f"[warn] 删除 {_fp} 失败: {_e}")
+        print(f"[keep-best-only] 已清理中间 checkpoint, 释放 {_freed / 1e9:.2f} GB")
+
     # 归档到 results/_model_performance/{model}/{ts}/ (含 metrics/info/README)
     report_dir = _write_model_report(
         result=result,
