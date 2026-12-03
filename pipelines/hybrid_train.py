@@ -1117,7 +1117,8 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
         配合 HYBRID_CTHBNET_LOSS_SEEDS="0,1,2" 实现每档多 seed 重复;
         可选 HYBRID_CTHBNET_LOSS_LRS="0.0001,0.001" 在同一损失上并列多个学习率.
     - HYBRID_CTHBNET_LIST="baseline,up_type=dysample,conv_type=parallel_local"
-        按档依次覆写 cthbnet 可插拔结构开关 (档内多键用 "+"), 用于结构模块消融.
+        按档依次覆写 cthbnet 可插拔结构开关 (档内多键用 "+"), 用于结构模块消融;
+        可选 HYBRID_CTHBNET_SEEDS="1,2" 对每档重复多个 train_seed (3-seed 复核).
     - HYBRID_TRANSUNET_LIST="baseline,up_type=dysample,resblock_type=convnext,use_m1=1"
         按档依次覆写 transunet 可插拔模块开关 (档内多键用 "+"), 用于模块扫描/消融;
         第一档不加覆写时训练全部 basemodel 作基线, 后续档只训 transunet 变体。
@@ -1188,23 +1189,37 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
         specs = [s.strip() for s in cthbnet_list_str.split(",") if s.strip()]
         module_overrides = _load_module_overrides(get_yaml(config_path))
         seed = _current_seed(config_path)
-        runner = _ResumeRunner(f"cthbnet_list:{cthbnet_list_str}", seed)
-        for idx, spec in enumerate(specs):
+        # 可选: HYBRID_CTHBNET_SEEDS="1,2" 对每个结构档重复多个 train_seed (3-seed 复核).
+        # 留空则沿用单次训练 (train_seed 取基础 seed), 与历史行为一致.
+        seeds_str = (os.environ.get("HYBRID_CTHBNET_SEEDS") or "").strip()
+        seeds = [int(s) for s in seeds_str.split(",") if s.strip()] or [None]
+        branch_id = f"cthbnet_list:{cthbnet_list_str}"
+        if seeds_str:
+            branch_id += f"@seeds:{seeds_str}"
+        runner = _ResumeRunner(branch_id, seed)
+        total = len(specs) * len(seeds)
+        step = 0
+        for spec in specs:
             overrides = _parse_cthbnet_spec(spec)
             bs_ov, lr_ov = _resolve_module_override(module_overrides, spec)
-            resume_ts = runner.get(spec)   # spec 原文即 spec_signature
-            print(f"\n########## [cthbnet 模块扫描 {idx + 1}/{len(specs)}] "
-                  f"{spec} -> {overrides or '默认(无覆写)'}"
-                  f"{_fmt_hparam_override(bs_ov, lr_ov)} ##########")
-            hybrid_train_pipeline(
-                config_path,
-                model_list=["cthbnet"],
-                model_config_overrides={"cthbnet": overrides},
-                batch_size_override=bs_ov,
-                learning_rate_override=lr_ov,
-                resume_timestamp=resume_ts,
-            )
-            runner.mark_done(spec)
+            for sd in seeds:
+                step += 1
+                sig = spec if sd is None else f"seed={sd}|{spec}"
+                resume_ts = runner.get(sig)
+                print(f"\n########## [cthbnet 模块扫描 {step}/{total}] "
+                      f"{spec} -> {overrides or '默认(无覆写)'}"
+                      f"{_fmt_hparam_override(bs_ov, lr_ov)}"
+                      f"{'' if sd is None else f' | train_seed={sd}'} ##########")
+                hybrid_train_pipeline(
+                    config_path,
+                    model_list=["cthbnet"],
+                    model_config_overrides={"cthbnet": overrides},
+                    batch_size_override=bs_ov,
+                    learning_rate_override=lr_ov,
+                    train_seed_override=sd,
+                    resume_timestamp=resume_ts,
+                )
+                runner.mark_done(sig)
     elif transunet_list_str:
         # 每档只训 transunet (idx=0 => train_seed=base+0), 使 baseline 与各变体共用同一
         # train_seed, 避免把 seed 差异混进模块效应; 5-base 横向对比请另起一次(不带本变量)。
