@@ -1118,7 +1118,8 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
         可选 HYBRID_CTHBNET_LOSS_LRS="0.0001,0.001" 在同一损失上并列多个学习率.
     - HYBRID_CTHBNET_LIST="baseline,up_type=dysample,conv_type=parallel_local"
         按档依次覆写 cthbnet 可插拔结构开关 (档内多键用 "+"), 用于结构模块消融;
-        可选 HYBRID_CTHBNET_SEEDS="1,2" 对每档重复多个 train_seed (3-seed 复核).
+        可选 HYBRID_CTHBNET_SEEDS="1,2" 对每档重复多个 train_seed (3-seed 复核);
+        可选 HYBRID_CTHBNET_LOSS_TYPE=boundary_bce 叠加损失覆写 (结构×损失组合实验).
     - HYBRID_TRANSUNET_LIST="baseline,up_type=dysample,resblock_type=convnext,use_m1=1"
         按档依次覆写 transunet 可插拔模块开关 (档内多键用 "+"), 用于模块扫描/消融;
         第一档不加覆写时训练全部 basemodel 作基线, 后续档只训 transunet 变体。
@@ -1193,9 +1194,16 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
         # 留空则沿用单次训练 (train_seed 取基础 seed), 与历史行为一致.
         seeds_str = (os.environ.get("HYBRID_CTHBNET_SEEDS") or "").strip()
         seeds = [int(s) for s in seeds_str.split(",") if s.strip()] or [None]
+        # 可选: HYBRID_CTHBNET_LOSS_TYPE=boundary_bce 让结构扫描叠加损失覆写 (组合实验);
+        # 留空则沿用配置文件 training.loss_type, 与历史行为一致.
+        loss_ov = (os.environ.get("HYBRID_CTHBNET_LOSS_TYPE") or "").strip() or None
+        if loss_ov is not None and loss_ov not in ('original', 'focal_dice') and loss_ov not in _EXTRA_LOSS_FNS:
+            raise ValueError(f"HYBRID_CTHBNET_LOSS_TYPE 未知损失: {loss_ov}")
         branch_id = f"cthbnet_list:{cthbnet_list_str}"
         if seeds_str:
             branch_id += f"@seeds:{seeds_str}"
+        if loss_ov:
+            branch_id += f"@loss:{loss_ov}"
         runner = _ResumeRunner(branch_id, seed)
         total = len(specs) * len(seeds)
         step = 0
@@ -1209,6 +1217,7 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
                 print(f"\n########## [cthbnet 模块扫描 {step}/{total}] "
                       f"{spec} -> {overrides or '默认(无覆写)'}"
                       f"{_fmt_hparam_override(bs_ov, lr_ov)}"
+                      f"{'' if loss_ov is None else f' | loss_type={loss_ov}'}"
                       f"{'' if sd is None else f' | train_seed={sd}'} ##########")
                 hybrid_train_pipeline(
                     config_path,
@@ -1216,6 +1225,7 @@ def run_hybrid_train_pipeline(config_path: Optional[str] = None) -> None:
                     model_config_overrides={"cthbnet": overrides},
                     batch_size_override=bs_ov,
                     learning_rate_override=lr_ov,
+                    loss_type_override=loss_ov,
                     train_seed_override=sd,
                     resume_timestamp=resume_ts,
                 )
